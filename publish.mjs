@@ -1,0 +1,89 @@
+// 소식 파일을 검사하고, 잠가서 today.bin으로 올린다.
+// 쓰는 법: node publish.mjs /tmp/topics.json "이름1,이름2"        (--check를 붙이면 검사만 한다)
+import { execFileSync } from 'node:child_process'
+import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url)), at = name => resolve(here, name)
+const [input, wanted, only] = process.argv.slice(2)
+const fail = lines => { console.error(['올리지 않았습니다. 고쳐서 다시 실행하세요.', ...lines.map(l => '- ' + l)].join('\n')); process.exit(1) }
+if (!input || !wanted) fail(['소식 파일의 경로와 관심사 이름을 함께 적어야 합니다'])
+if (resolve(input).startsWith(here + sep)) fail(['잠그지 않은 소식 파일이 저장소 안에 있습니다. /tmp에 두세요'])
+
+// 오늘 날짜는 한국 시간으로 여기서 정한다
+const now = new Date(process.env.FEED_NOW ?? Date.now()), korea = o => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', ...o }).format(now)
+const on = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(now)
+const day = korea({ weekday: 'long' }) + ' 아침', date = korea({ month: 'long', day: 'numeric' })
+
+let topics
+try { topics = JSON.parse(readFileSync(input, 'utf8')) } catch (e) { fail(['JSON으로 읽을 수 없습니다: ' + e.message]) }
+topics = topics.topics ?? topics
+
+const wrong = [], text = (where, v, min, max) => {
+  if (typeof v !== 'string') return wrong.push(`${where}: 글이 없습니다`)
+  if (v.trim().length < min || v.length > max) wrong.push(`${where}: ${min}~${max}자여야 하는데 ${v.length}자입니다`)
+  if (/[<>]|\*\*|\]\(|https?:\/\//.test(v)) wrong.push(`${where}: 꾸밈 기호나 주소가 섞여 있습니다`)
+}
+const seenFile = at('seen.json'), seen = existsSync(seenFile) ? JSON.parse(readFileSync(seenFile, 'utf8')) : []
+const mark = u => createHash('sha256').update('briefing-feed ' + u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/$/, '')).digest('hex').slice(0, 24)
+const names = wanted.split(',').map(s => s.trim()).filter(Boolean), marks = new Set()
+
+for (const extra of Object.keys(topics).filter(n => !names.includes(n))) wrong.push(`'${extra}'은 정한 관심사가 아닙니다`)
+for (const name of names) {
+  const topic = topics[name]
+  if (!topic) { wrong.push(`'${name}'이 없습니다`); continue }
+  if (topic.quiet != null) {
+    if (!Array.isArray(topic.quiet) || topic.quiet.length !== 2) wrong.push(`${name} quiet: [제목, 설명] 두 개여야 합니다`)
+    else { text(`${name} quiet 제목`, topic.quiet[0], 2, 40); text(`${name} quiet 설명`, topic.quiet[1], 5, 160) }
+  }
+  if (topic.note != null) text(`${name} note`, topic.note, 0, 160)
+  const items = topic.items
+  if (!Array.isArray(items) || items.length > 3 || (items.length === 0 && !topic.quiet)) { wrong.push(`${name}: 소식은 1~3개여야 합니다`); continue }
+  items.forEach((item, i) => {
+    const where = `${name} ${i + 1}번`
+    text(`${where} 제목(t)`, item.t, 6, 60); text(`${where} 내용(b)`, item.b, 60, 600); text(`${where} 왜 중요한지(w)`, item.w, 10, 200); text(`${where} 출처 줄(m)`, item.m, 4, 80)
+    if (typeof item.k !== 'string' || !String(item.t).includes(item.k)) wrong.push(`${where} 강조(k): 제목에 그대로 있는 말이거나 빈 글이어야 합니다`)
+    if (typeof item.o !== 'boolean') wrong.push(`${where} 지난 소식(o): true나 false여야 합니다`)
+    if (!Array.isArray(item.s) || item.s.length < 1 || item.s.length > 4) return wrong.push(`${where} 출처(s): 1~4개여야 합니다`)
+    item.s.forEach((row, n) => {
+      const [who, link, when] = Array.isArray(row) ? row : []
+      if (!who || !/^\d{1,2}월\s\d{1,2}일$/.test(when ?? '')) wrong.push(`${where} 출처 ${n + 1}: [이름, 주소, "12월 31일"] 모양이어야 합니다`)
+      let url; try { url = new URL(link) } catch {}
+      if (url?.protocol !== 'https:') return wrong.push(`${where} 출처 ${n + 1}: https 주소가 아닙니다`)
+      if (n > 0) return
+      const m = mark(url)
+      if (!topic.quiet && seen.some(s => s.m === m && s.on !== on)) wrong.push(`${where}: 이미 보낸 소식입니다 (${item.t}). 빼거나 달라진 점을 다룬 새 기사로 바꾸세요`)
+      marks.add(m)
+    })
+  })
+}
+if (wrong.length) fail(wrong)
+console.log(`검사 통과: ${date} ${day}, ` + names.map(n => `${n} ${topics[n].items.length}개`).join(', '))
+if (only === '--check') process.exit(0)
+
+// 잠그기: 폰의 짝(lock.txt)으로만 잠글 수 있고, 푸는 열쇠는 폰에만 있다
+const info = Buffer.from('briefing-feed-1'), lock = Buffer.from(readFileSync(at('lock.txt'), 'utf8').trim(), 'base64')
+if (lock.length !== 32) fail(['lock.txt가 잘못됐습니다'])
+const theirs = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), lock]), type: 'spki', format: 'der' })
+const once = generateKeyPairSync('x25519'), mine = once.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
+const key = Buffer.from(hkdfSync('sha256', diffieHellman({ privateKey: once.privateKey, publicKey: theirs }), Buffer.concat([mine, lock]), info, 32))
+const nonce = randomBytes(12), c = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 }); c.setAAD(info)
+const news = JSON.stringify({ on, day, date, topics }).replace(/(\d월) (\d{1,2}일)/g, '$1\u00a0$2')   // 날짜 가운데에서 줄이 바뀌지 않게 한다
+writeFileSync(at('today.bin'), Buffer.concat([mine, nonce, c.update(news), c.final(), c.getAuthTag()]))
+const old = new Date(now - 14 * 864e5).toISOString().slice(0, 10)
+writeFileSync(seenFile, JSON.stringify([...seen.filter(s => s.on > old && s.on !== on), ...[...marks].map(m => ({ on, m }))]) + '\n')
+if (only === '--local') { console.log('잠갔습니다'); process.exit(0) }
+
+const git = (...a) => execFileSync('git', ['-C', here, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+git('add', 'today.bin', 'seen.json')
+git('commit', '-qm', on)
+for (let n = 1; ; n++) {
+  try { git('push', '-q', 'origin', 'HEAD:main'); break } catch (e) {
+    if (n === 4) fail(['GitHub에 올리지 못했습니다: ' + String(e.stderr).trim().split('\n').pop()])
+    try { git('pull', '-q', '--rebase', 'origin', 'main') } catch {}
+    execFileSync('sleep', [String(2 ** n)])
+  }
+}
+console.log('올렸습니다')

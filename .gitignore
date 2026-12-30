@@ -1,0 +1,8 @@
+# 정한 파일만 올린다. 잠그지 않은 소식이 실수로 올라가지 않게 한다.
+*
+!.gitignore
+!README.md
+!publish.mjs
+!lock.txt
+!today.bin
+!seen.json
