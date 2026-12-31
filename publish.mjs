@@ -1,7 +1,7 @@
 // 소식 파일을 검사하고, 잠가서 today.bin으로 올린다.
-// 쓰는 법: node publish.mjs /tmp/topics.json "이름1,이름2"        (--check를 붙이면 검사만 한다)
+// 쓰는 법: SEEN_KEY=비밀값 node publish.mjs /tmp/topics.json "이름1,이름2"        (--check를 붙이면 검사만 한다)
 import { execFileSync } from 'node:child_process'
-import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createHash, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +12,8 @@ const fail = lines => { console.error(['올리지 않았습니다. 고쳐서 다
 if (!input || !wanted) fail(['소식 파일의 경로와 관심사 이름을 함께 적어야 합니다'])
 if (resolve(input).startsWith(here + sep)) fail(['잠그지 않은 소식 파일이 저장소 안에 있습니다. /tmp에 두세요'])
 
-// 오늘 날짜는 한국 시간으로 여기서 정한다
+// 오늘 날짜는 한국 시간으로 여기서 정한다. FEED_NOW는 시험할 때만 쓴다: 앞날짜 파일이 올라가면 폰이 그날까지 새 소식을 받지 않는다
+if (process.env.FEED_NOW && !only) fail(['FEED_NOW를 준 채로는 올릴 수 없습니다'])
 const now = new Date(process.env.FEED_NOW ?? Date.now()), korea = o => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', ...o }).format(now)
 const on = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(now)
 const day = korea({ weekday: 'long' }) + ' 아침', date = korea({ month: 'long', day: 'numeric' })
@@ -27,7 +28,10 @@ const wrong = [], text = (where, v, min, max) => {
   if (/[<>]|\*\*|\]\(|https?:\/\//.test(v)) wrong.push(`${where}: 꾸밈 기호나 주소가 섞여 있습니다`)
 }
 const seenFile = at('seen.json'), seen = existsSync(seenFile) ? JSON.parse(readFileSync(seenFile, 'utf8')) : []
-const mark = u => createHash('sha256').update('briefing-feed ' + u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/$/, '')).digest('hex').slice(0, 24)
+// 보낸 기사의 표시. 비밀값 없이 만들면 누구나 주소를 넣어 어떤 기사인지 맞춰 볼 수 있다. 비밀값은 이 저장소에 적지 않는다
+const secret = process.env.SEEN_KEY ?? ''
+if (createHash('sha256').update(secret).digest('hex').slice(0, 8) !== 'f7d29c58') fail(['SEEN_KEY가 없거나 다릅니다. 지시문에 적힌 명령을 그대로 쓰세요'])
+const mark = u => createHmac('sha256', secret).update(u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/$/, '')).digest('hex').slice(0, 24)
 const names = wanted.split(',').map(s => s.trim()).filter(Boolean), marks = new Set()
 
 for (const extra of Object.keys(topics).filter(n => !names.includes(n))) wrong.push(`'${extra}'은 정한 관심사가 아닙니다`)
@@ -77,13 +81,14 @@ writeFileSync(seenFile, JSON.stringify([...seen.filter(s => s.on > old && s.on !
 if (only === '--local') { console.log('잠갔습니다'); process.exit(0) }
 
 const git = (...a) => execFileSync('git', ['-C', here, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-git('add', 'today.bin', 'seen.json')
-git('commit', '-qm', on)
+const save = () => { git('add', 'today.bin', 'seen.json'); git('commit', '-qm', on) }
+save()
 for (let n = 1; ; n++) {
   try { git('push', '-q', 'origin', 'HEAD:main'); break } catch (e) {
     if (n === 4) fail(['GitHub에 올리지 못했습니다: ' + String(e.stderr).trim().split('\n').pop()])
-    try { git('pull', '-q', '--rebase', 'origin', 'main') } catch {}
     execFileSync('sleep', [String(2 ** n)])
+    // 그사이 다른 것이 올라왔으면 그 위에 이 두 파일만 다시 얹는다
+    try { git('fetch', '-q', 'origin', 'main'); git('reset', '-q', 'FETCH_HEAD'); save() } catch {}
   }
 }
 console.log('올렸습니다')
