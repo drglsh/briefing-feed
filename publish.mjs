@@ -77,7 +77,7 @@ if (!Array.isArray(market) || market.length > 6 || new Set(market.map(p => p?.n)
 else market.forEach((p, i) => {
   const where = `홈 숫자 ${i + 1}번`
   text(`${where} 이름(n)`, p?.n, 2, 12)
-  if (!/^\d{1,3}(,\d{3})*\.\d{2}$/.test(p?.v ?? '')) wrong.push(`${where} 값(v): "4,214.17" 모양이어야 합니다`)
+  if (typeof p?.v !== 'string' || !/^\d{1,3}(,\d{3})*\.\d{2}$/.test(p.v)) wrong.push(`${where} 값(v): "4,214.17"처럼 따옴표 안에 적어야 합니다`)
   if (!/^([+-]\d{1,2}\.\d{2}|0\.00)%$/.test(p?.c ?? '')) wrong.push(`${where} 오르내림(c): "+0.31%", "-0.15%", "0.00%" 모양이어야 합니다`)
   if (!day2.test(p?.d ?? '')) wrong.push(`${where} 날짜(d): "12월 30일" 모양이어야 합니다`)
   source(`${where} 출처(s)`, p?.s)
