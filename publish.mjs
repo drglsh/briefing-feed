@@ -18,9 +18,9 @@ const now = new Date(process.env.FEED_NOW ?? Date.now()), korea = o => new Intl.
 const on = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(now)
 const day = korea({ weekday: 'long' }) + ' 아침', date = korea({ month: 'long', day: 'numeric' })
 
-let topics
-try { topics = JSON.parse(readFileSync(input, 'utf8')) } catch (e) { fail(['JSON으로 읽을 수 없습니다: ' + e.message]) }
-topics = topics.topics ?? topics
+let topics, home
+try { ({ topics, home } = JSON.parse(readFileSync(input, 'utf8'))) } catch (e) { fail(['JSON으로 읽을 수 없습니다: ' + e.message]) }
+if (!topics || !home) fail(['맨 바깥에 topics와 home이 있어야 합니다'])
 
 const wrong = [], text = (where, v, min, max) => {
   if (typeof v !== 'string') return wrong.push(`${where}: 글이 없습니다`)
@@ -34,6 +34,28 @@ if (createHash('sha256').update(secret).digest('hex').slice(0, 8) !== 'f7d29c58'
 const mark = u => createHmac('sha256', secret).update(u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/$/, '')).digest('hex').slice(0, 24)
 const names = wanted.split(',').map(s => s.trim()).filter(Boolean), marks = new Set()
 
+const day2 = /^\d{1,2}월\s\d{1,2}일$/
+const source = (where, row) => {
+  const [who, link, when] = Array.isArray(row) ? row : []
+  if (!who || !day2.test(when ?? '')) wrong.push(`${where}: [이름, 주소, "12월 31일"] 모양이어야 합니다`)
+  let url; try { url = new URL(link) } catch {}
+  if (url?.protocol === 'https:') return url
+  wrong.push(`${where}: https 주소가 아닙니다`)
+}
+// 소식 하나를 검사한다. again은 다시 보내도 되는지, taken은 다른 칸에 이미 쓴 기사의 표시다
+const story = (where, item, again, taken) => {
+  text(`${where} 제목(t)`, item.t, 6, 60); text(`${where} 내용(b)`, item.b, 60, 600); text(`${where} 왜 중요한지(w)`, item.w, 10, 200); text(`${where} 출처 줄(m)`, item.m, 4, 80)
+  if (typeof item.k !== 'string' || !String(item.t).includes(item.k)) wrong.push(`${where} 강조(k): 제목에 그대로 있는 말이거나 빈 글이어야 합니다`)
+  if (typeof item.o !== 'boolean') wrong.push(`${where} 지난 소식(o): true나 false여야 합니다`)
+  if (!Array.isArray(item.s) || item.s.length < 1 || item.s.length > 4) return wrong.push(`${where} 출처(s): 1~4개여야 합니다`)
+  const [url] = item.s.map((row, n) => source(`${where} 출처 ${n + 1}`, row))
+  if (!url) return
+  const m = mark(url)
+  if (!again && seen.some(s => s.m === m && s.on !== on)) wrong.push(`${where}: 이미 보낸 소식입니다 (${item.t}). 빼거나 달라진 점을 다룬 새 기사로 바꾸세요`)
+  if (taken?.has(m)) wrong.push(`${where}: 관심사 칸에 이미 쓴 소식입니다 (${item.t}). 다른 소식으로 바꾸세요`)
+  marks.add(m)
+}
+
 for (const extra of Object.keys(topics).filter(n => !names.includes(n))) wrong.push(`'${extra}'은 정한 관심사가 아닙니다`)
 for (const name of names) {
   const topic = topics[name]
@@ -45,26 +67,24 @@ for (const name of names) {
   if (topic.note != null) text(`${name} note`, topic.note, 0, 160)
   const items = topic.items
   if (!Array.isArray(items) || items.length > 3 || (items.length === 0 && !topic.quiet)) { wrong.push(`${name}: 소식은 1~3개여야 합니다`); continue }
-  items.forEach((item, i) => {
-    const where = `${name} ${i + 1}번`
-    text(`${where} 제목(t)`, item.t, 6, 60); text(`${where} 내용(b)`, item.b, 60, 600); text(`${where} 왜 중요한지(w)`, item.w, 10, 200); text(`${where} 출처 줄(m)`, item.m, 4, 80)
-    if (typeof item.k !== 'string' || !String(item.t).includes(item.k)) wrong.push(`${where} 강조(k): 제목에 그대로 있는 말이거나 빈 글이어야 합니다`)
-    if (typeof item.o !== 'boolean') wrong.push(`${where} 지난 소식(o): true나 false여야 합니다`)
-    if (!Array.isArray(item.s) || item.s.length < 1 || item.s.length > 4) return wrong.push(`${where} 출처(s): 1~4개여야 합니다`)
-    item.s.forEach((row, n) => {
-      const [who, link, when] = Array.isArray(row) ? row : []
-      if (!who || !/^\d{1,2}월\s\d{1,2}일$/.test(when ?? '')) wrong.push(`${where} 출처 ${n + 1}: [이름, 주소, "12월 31일"] 모양이어야 합니다`)
-      let url; try { url = new URL(link) } catch {}
-      if (url?.protocol !== 'https:') return wrong.push(`${where} 출처 ${n + 1}: https 주소가 아닙니다`)
-      if (n > 0) return
-      const m = mark(url)
-      if (!topic.quiet && seen.some(s => s.m === m && s.on !== on)) wrong.push(`${where}: 이미 보낸 소식입니다 (${item.t}). 빼거나 달라진 점을 다룬 새 기사로 바꾸세요`)
-      marks.add(m)
-    })
-  })
+  items.forEach((item, i) => story(`${name} ${i + 1}번`, item, topic.quiet))
 }
+// 홈: 주요 뉴스와 숫자. 모자라도 관심사 소식은 올라가야 하므로 수가 적은 것은 알리기만 한다
+const { news: heads, market } = home, taken = new Set(marks)
+if (!Array.isArray(heads) || heads.length > 5) wrong.push('home의 news는 5개까지의 목록이어야 합니다')
+else heads.forEach((item, i) => story(`홈 뉴스 ${i + 1}번`, item, false, taken))
+if (!Array.isArray(market) || market.length > 6 || new Set(market.map(p => p?.n)).size !== market.length) wrong.push('home의 market은 이름이 겹치지 않는 6개까지의 목록이어야 합니다')
+else market.forEach((p, i) => {
+  const where = `홈 숫자 ${i + 1}번`
+  text(`${where} 이름(n)`, p?.n, 2, 12)
+  if (!/^\d{1,3}(,\d{3})*\.\d{2}$/.test(p?.v ?? '')) wrong.push(`${where} 값(v): "4,214.17" 모양이어야 합니다`)
+  if (!/^([+-]\d{1,2}\.\d{2}|0\.00)%$/.test(p?.c ?? '')) wrong.push(`${where} 오르내림(c): "+0.31%", "-0.15%", "0.00%" 모양이어야 합니다`)
+  if (!day2.test(p?.d ?? '')) wrong.push(`${where} 날짜(d): "12월 30일" 모양이어야 합니다`)
+  source(`${where} 출처(s)`, p?.s)
+})
 if (wrong.length) fail(wrong)
-console.log(`검사 통과: ${date} ${day}, ` + names.map(n => `${n} ${topics[n].items.length}개`).join(', '))
+console.log(`검사 통과: ${date} ${day}, ` + names.map(n => `${n} ${topics[n].items.length}개`).join(', ') + `, 홈 뉴스 ${heads.length}개, 숫자 ${market.length}개`)
+if (heads.length < 3) console.log('주의: 홈 뉴스가 3개보다 적습니다. 더 찾을 수 있으면 채우세요')
 if (only === '--check') process.exit(0)
 
 // 잠그기: 폰의 짝(lock.txt)으로만 잠글 수 있고, 푸는 열쇠는 폰에만 있다
@@ -74,7 +94,7 @@ const theirs = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b
 const once = generateKeyPairSync('x25519'), mine = once.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
 const key = Buffer.from(hkdfSync('sha256', diffieHellman({ privateKey: once.privateKey, publicKey: theirs }), Buffer.concat([mine, lock]), info, 32))
 const nonce = randomBytes(12), c = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 }); c.setAAD(info)
-const news = JSON.stringify({ on, day, date, topics }).replace(/(\d월) (\d{1,2}일)/g, '$1\u00a0$2')   // 날짜 가운데에서 줄이 바뀌지 않게 한다
+const news = JSON.stringify({ on, day, date, topics, home: { news: heads, market } }).replace(/(\d월) (\d{1,2}일)/g, '$1\u00a0$2')   // 날짜 가운데에서 줄이 바뀌지 않게 한다
 writeFileSync(at('today.bin'), Buffer.concat([mine, nonce, c.update(news), c.final(), c.getAuthTag()]))
 const old = new Date(now - 14 * 864e5).toISOString().slice(0, 10)
 writeFileSync(seenFile, JSON.stringify([...seen.filter(s => s.on > old && s.on !== on), ...[...marks].map(m => ({ on, m }))]) + '\n')
